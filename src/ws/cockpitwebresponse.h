@@ -103,6 +103,8 @@ void                  cockpit_web_response_file          (CockpitWebResponse *re
                                                           const gchar *escaped,
                                                           const gchar **roots);
 
+void                  cockpit_web_response_enable_gzip   (CockpitWebResponse *response);
+
 void                  cockpit_web_response_file_or_gz    (CockpitWebResponse *response,
                                                           const gchar *escaped,
                                                           const gchar **roots);

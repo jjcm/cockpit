@@ -66,6 +66,9 @@ struct _CockpitWebResponse {
   gboolean keep_alive;
 
   GList *filters;
+
+  /* Optional on-the-fly compression of the (filtered) body */
+  GZlibCompressor *compressor;
 };
 
 /* A megabyte is when we start to consider queue full enough */
@@ -132,6 +135,7 @@ cockpit_web_response_dispose (GObject *object)
     cockpit_web_response_done (self);
   g_list_free_full (self->filters, g_object_unref);
   self->filters = NULL;
+  g_clear_object (&self->compressor);
 
   G_OBJECT_CLASS (cockpit_web_response_parent_class)->dispose (object);
 }
@@ -460,8 +464,8 @@ queue_bytes (CockpitWebResponse *self,
 }
 
 static void
-queue_block (CockpitWebResponse *self,
-             GBytes *block)
+queue_block_raw (CockpitWebResponse *self,
+                 GBytes *block)
 {
   gsize length = g_bytes_get_size (block);
   GBytes *bytes;
@@ -504,6 +508,70 @@ queue_block (CockpitWebResponse *self,
     }
 }
 
+/*
+ * Run @block through the response's compressor. Pass @block as NULL to
+ * finish the stream, flushing whatever the compressor still buffers.
+ * Returns the compressed output, which may be empty.
+ */
+static GBytes *
+compress_block (CockpitWebResponse *self,
+                GBytes *block)
+{
+  gconstpointer input = NULL;
+  gsize input_size = 0;
+  GByteArray *output = g_byte_array_new ();
+  guint8 buffer[8192];
+  GConverterFlags flags = block ? G_CONVERTER_NO_FLAGS : G_CONVERTER_INPUT_AT_END;
+
+  if (block)
+    input = g_bytes_get_data (block, &input_size);
+
+  for (;;)
+    {
+      gsize bytes_read = 0;
+      gsize bytes_written = 0;
+      g_autoptr(GError) error = NULL;
+      GConverterResult result;
+
+      result = g_converter_convert (G_CONVERTER (self->compressor),
+                                    input, input_size, buffer, sizeof buffer,
+                                    flags, &bytes_read, &bytes_written, &error);
+
+      if (result == G_CONVERTER_ERROR)
+        {
+          /* GZlibCompressor only fails this way on programmer error */
+          g_critical ("%s: compressing response failed: %s", self->logname, error->message);
+          break;
+        }
+
+      g_byte_array_append (output, buffer, bytes_written);
+      input = ((const guint8 *)input) + bytes_read;
+      input_size -= bytes_read;
+
+      if (result == G_CONVERTER_FINISHED)
+        break;
+      if (block && input_size == 0 && bytes_written < sizeof buffer)
+        break;
+    }
+
+  return g_byte_array_free_to_bytes (output);
+}
+
+static void
+queue_block (CockpitWebResponse *self,
+             GBytes *block)
+{
+  if (self->compressor)
+    {
+      g_autoptr(GBytes) compressed = compress_block (self, block);
+      queue_block_raw (self, compressed);
+    }
+  else
+    {
+      queue_block_raw (self, block);
+    }
+}
+
 typedef struct {
   CockpitWebResponse *response;
   GList *filters;
@@ -527,6 +595,26 @@ queue_filter (gpointer data,
     {
       queue_block (qs->response, bytes);
     }
+}
+
+/**
+ * cockpit_web_response_enable_gzip:
+ * @self: the response
+ *
+ * Compress the (filtered) response body on the fly with gzip.
+ *
+ * Only valid for responses without a fixed Content-Length (chunked
+ * transfer). The caller is responsible for having negotiated the
+ * encoding with the client and for sending the Content-Encoding: gzip
+ * response header. Must be called before any body is queued.
+ */
+void
+cockpit_web_response_enable_gzip (CockpitWebResponse *self)
+{
+  g_return_if_fail (COCKPIT_IS_WEB_RESPONSE (self));
+  g_return_if_fail (self->compressor == NULL);
+
+  self->compressor = g_zlib_compressor_new (G_ZLIB_COMPRESSOR_FORMAT_GZIP, -1);
 }
 
 /**
@@ -600,6 +688,13 @@ cockpit_web_response_complete (CockpitWebResponse *self)
   /* Hold a reference until cockpit_web_response_done() */
   g_object_ref (self);
   self->complete = TRUE;
+
+  if (self->compressor && !g_str_equal (self->method, "HEAD"))
+    {
+      /* Finish the compressed stream, flushing what it still buffers */
+      g_autoptr(GBytes) tail = compress_block (self, NULL);
+      queue_block_raw (self, tail);
+    }
 
   if (self->chunked && !g_str_equal(self->method, "HEAD"))
     {
@@ -1096,6 +1191,9 @@ cockpit_web_response_error_with_body (CockpitWebResponse *self,
 
   g_return_if_fail (COCKPIT_IS_WEB_RESPONSE (self));
 
+  /* The error replaces whatever response compression was set up for */
+  g_clear_object (&self->compressor);
+
   if (reason)
     {
       /* If sending arbitrary messages, make sure they're escaped */
@@ -1374,6 +1472,16 @@ web_response_file (CockpitWebResponse *response,
 
   if (is_gzip)
     seen |= append_header (string, "Content-Encoding", "gzip");
+
+  /* The body is compressed on the fly, so its size is not known up front */
+  if (response->compressor)
+    {
+      seen |= append_header (string, "Content-Encoding", "gzip");
+      seen |= append_header (string, "Vary",
+                             response->cache_type == COCKPIT_WEB_RESPONSE_CACHE
+                                 ? "Cookie, Accept-Encoding" : "Accept-Encoding");
+      content_length = -1;
+    }
 
   g_autoptr(GBytes) headers_block = finish_headers (response, string, content_length, 200, seen);
   queue_bytes (response, headers_block);
