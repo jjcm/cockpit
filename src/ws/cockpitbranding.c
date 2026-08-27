@@ -214,6 +214,7 @@ cockpit_branding_serve (CockpitWebService *service,
                         CockpitWebResponse *response,
                         const gchar *full_path,
                         const gchar *static_path,
+                        gboolean accept_gzip,
                         GHashTable *local_os_release,
                         const gchar **local_roots)
 {
@@ -242,7 +243,7 @@ cockpit_branding_serve (CockpitWebService *service,
     }
   else
     {
-      cockpit_web_response_file (response, static_path, local_roots);
+      cockpit_web_response_file_negotiated (response, static_path, local_roots, accept_gzip);
     }
 
 out:

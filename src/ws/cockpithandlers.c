@@ -706,12 +706,13 @@ cockpit_handler_default (CockpitWebServer *server,
         }
       else if (g_str_has_prefix (remainder, "/static/"))
         {
+          gboolean accept_gzip = request_accepts_gzip (headers);
           /* Stylesheets are templated at request time, so they cannot have
            * precompressed siblings; compress them on the fly instead. */
-          if (g_str_has_suffix (remainder, ".css") && request_accepts_gzip (headers))
+          if (g_str_has_suffix (remainder, ".css") && accept_gzip)
             cockpit_web_response_enable_gzip (response);
           cockpit_branding_serve (service, response, path, remainder + 8,
-                                  data->os_release, data->branding_roots);
+                                  accept_gzip, data->os_release, data->branding_roots);
           return TRUE;
         }
     }

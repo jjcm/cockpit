@@ -19,6 +19,7 @@ void            cockpit_branding_serve                      (CockpitWebService *
                                                              CockpitWebResponse *response,
                                                              const gchar *full_path,
                                                              const gchar *static_path,
+                                                             gboolean accept_gzip,
                                                              GHashTable *local_os_release,
                                                              const gchar **local_roots);
 

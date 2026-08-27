@@ -1363,7 +1363,7 @@ web_response_file (CockpitWebResponse *response,
 {
   g_return_if_fail (COCKPIT_IS_WEB_RESPONSE (response));
   g_return_if_fail (!search_gzip || template_func == NULL);
-  g_return_if_fail (search_gzip == accept_gzip);
+  g_return_if_fail (!accept_gzip || template_func == NULL);
 
   if (!escaped)
     escaped = cockpit_web_response_get_path (response);
@@ -1396,7 +1396,25 @@ web_response_file (CockpitWebResponse *response,
       g_assert (path_has_prefix (path, root));
 
       g_autoptr(GError) error = NULL;
-      file = g_mapped_file_new (path, FALSE, &error);
+
+      /* When the client accepts gzip, prefer a precompressed .gz sibling */
+      if (accept_gzip)
+        {
+          g_autofree gchar *gz_path = g_strconcat (path, ".gz", NULL);
+          file = g_mapped_file_new (gz_path, FALSE, &error);
+          if (file != NULL)
+            {
+              is_gzip = TRUE;
+            }
+          else if (g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOENT) ||
+                   g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NAMETOOLONG))
+            {
+              g_clear_error (&error);
+            }
+        }
+
+      if (file == NULL && error == NULL)
+        file = g_mapped_file_new (path, FALSE, &error);
 
       if (file == NULL && search_gzip &&
           g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
@@ -1473,6 +1491,13 @@ web_response_file (CockpitWebResponse *response,
   if (is_gzip)
     seen |= append_header (string, "Content-Encoding", "gzip");
 
+  /* A resource with negotiable encoding must tell caches that the body
+   * depends on the request's Accept-Encoding header */
+  if (accept_gzip || is_gzip)
+    seen |= append_header (string, "Vary",
+                           response->cache_type == COCKPIT_WEB_RESPONSE_CACHE
+                               ? "Cookie, Accept-Encoding" : "Accept-Encoding");
+
   /* The body is compressed on the fly, so its size is not known up front */
   if (response->compressor)
     {
@@ -1512,6 +1537,25 @@ cockpit_web_response_file (CockpitWebResponse *response,
                            const gchar **roots)
 {
   web_response_file (response, escaped, roots, FALSE, FALSE, NULL, NULL);
+}
+
+/**
+ * cockpit_web_response_file_negotiated:
+ * @response: the response
+ * @escaped: escaped path, or NULL to get from response
+ * @roots: directories to look for file in
+ * @accept_gzip: whether the request accepts gzip encoding
+ *
+ * Serve a file from disk, preferring a precompressed .gz sibling
+ * when the client accepts gzip content encoding.
+ */
+void
+cockpit_web_response_file_negotiated (CockpitWebResponse *response,
+                                      const gchar *escaped,
+                                      const gchar **roots,
+                                      gboolean accept_gzip)
+{
+  web_response_file (response, escaped, roots, FALSE, accept_gzip, NULL, NULL);
 }
 
 void
