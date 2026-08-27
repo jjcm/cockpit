@@ -365,8 +365,6 @@ function debug(...args) {
     }
 
     function boot() {
-        window.onload = null;
-
         translate();
         if (window.cockpit_po && window.cockpit_po[""]) {
             document.documentElement.lang = window.cockpit_po[""].language;
@@ -444,18 +442,24 @@ function debug(...args) {
     }
 
     function standard_auto_login() {
+        /* The server only serves the login page when the request carried no
+         * valid session cookie, so the outcome of the session check is
+         * already known: show the login form right away instead of blocking
+         * the first paint on a round trip. A successful check in the
+         * background (e.g. Kerberos or client certificate single sign-on)
+         * still logs in just as before. */
+        show_login();
+
         const xhr = new XMLHttpRequest();
         xhr.open("GET", login_path, true);
         xhr.onreadystatechange = function () {
             if (xhr.readyState == 4) {
                 if (xhr.status == 200) {
                     run(JSON.parse(xhr.responseText));
-                } else if (xhr.status == 401) {
-                    show_login();
+                } else if (xhr.status == 401 || xhr.status === 0) {
+                    /* No session: the login form is already shown */
                 } else if (xhr.statusText) {
                     fatal(decodeURIComponent(xhr.statusText));
-                } else if (xhr.status === 0) {
-                    show_login();
                 } else {
                     fatal(format(_("$0 error"), xhr.status));
                 }
@@ -1163,5 +1167,10 @@ function debug(...args) {
         login_reload(wanted);
     }
 
-    window.onload = boot;
+    /* Boot as soon as the document is parsed instead of blanking the
+     * server-rendered page until every subresource has finished loading */
+    if (document.readyState !== "loading")
+        boot();
+    else
+        document.addEventListener("DOMContentLoaded", boot);
 })();
