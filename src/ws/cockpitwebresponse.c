@@ -66,6 +66,12 @@ struct _CockpitWebResponse {
   gboolean keep_alive;
 
   GList *filters;
+
+  /* Optional on-the-fly compression of the (filtered) body */
+  GZlibCompressor *compressor;
+
+  /* Overrides the cache-type based default for the Vary header */
+  gchar *vary;
 };
 
 /* A megabyte is when we start to consider queue full enough */
@@ -132,6 +138,7 @@ cockpit_web_response_dispose (GObject *object)
     cockpit_web_response_done (self);
   g_list_free_full (self->filters, g_object_unref);
   self->filters = NULL;
+  g_clear_object (&self->compressor);
 
   G_OBJECT_CLASS (cockpit_web_response_parent_class)->dispose (object);
 }
@@ -146,6 +153,7 @@ cockpit_web_response_finalize (GObject *object)
   g_free (self->url_root);
   g_free (self->method);
   g_free (self->origin);
+  g_free (self->vary);
   g_assert (self->io == NULL);
   g_assert (self->out == NULL);
   g_queue_free_full (self->queue, (GDestroyNotify)g_bytes_unref);
@@ -460,8 +468,8 @@ queue_bytes (CockpitWebResponse *self,
 }
 
 static void
-queue_block (CockpitWebResponse *self,
-             GBytes *block)
+queue_block_raw (CockpitWebResponse *self,
+                 GBytes *block)
 {
   gsize length = g_bytes_get_size (block);
   GBytes *bytes;
@@ -504,6 +512,70 @@ queue_block (CockpitWebResponse *self,
     }
 }
 
+/*
+ * Run @block through the response's compressor. Pass @block as NULL to
+ * finish the stream, flushing whatever the compressor still buffers.
+ * Returns the compressed output, which may be empty.
+ */
+static GBytes *
+compress_block (CockpitWebResponse *self,
+                GBytes *block)
+{
+  gconstpointer input = NULL;
+  gsize input_size = 0;
+  GByteArray *output = g_byte_array_new ();
+  guint8 buffer[8192];
+  GConverterFlags flags = block ? G_CONVERTER_NO_FLAGS : G_CONVERTER_INPUT_AT_END;
+
+  if (block)
+    input = g_bytes_get_data (block, &input_size);
+
+  for (;;)
+    {
+      gsize bytes_read = 0;
+      gsize bytes_written = 0;
+      g_autoptr(GError) error = NULL;
+      GConverterResult result;
+
+      result = g_converter_convert (G_CONVERTER (self->compressor),
+                                    input, input_size, buffer, sizeof buffer,
+                                    flags, &bytes_read, &bytes_written, &error);
+
+      if (result == G_CONVERTER_ERROR)
+        {
+          /* GZlibCompressor only fails this way on programmer error */
+          g_critical ("%s: compressing response failed: %s", self->logname, error->message);
+          break;
+        }
+
+      g_byte_array_append (output, buffer, bytes_written);
+      input = ((const guint8 *)input) + bytes_read;
+      input_size -= bytes_read;
+
+      if (result == G_CONVERTER_FINISHED)
+        break;
+      if (block && input_size == 0 && bytes_written < sizeof buffer)
+        break;
+    }
+
+  return g_byte_array_free_to_bytes (output);
+}
+
+static void
+queue_block (CockpitWebResponse *self,
+             GBytes *block)
+{
+  if (self->compressor)
+    {
+      g_autoptr(GBytes) compressed = compress_block (self, block);
+      queue_block_raw (self, compressed);
+    }
+  else
+    {
+      queue_block_raw (self, block);
+    }
+}
+
 typedef struct {
   CockpitWebResponse *response;
   GList *filters;
@@ -527,6 +599,45 @@ queue_filter (gpointer data,
     {
       queue_block (qs->response, bytes);
     }
+}
+
+/**
+ * cockpit_web_response_set_vary:
+ * @self: the response
+ * @vary: the value for the Vary response header
+ *
+ * Override the cache-type based default (Vary: Cookie for cachable
+ * responses) for resources whose content does not depend on cookies,
+ * so that private caches keep them across session cookie changes.
+ */
+void
+cockpit_web_response_set_vary (CockpitWebResponse *self,
+                               const gchar *vary)
+{
+  g_return_if_fail (COCKPIT_IS_WEB_RESPONSE (self));
+
+  g_free (self->vary);
+  self->vary = g_strdup (vary);
+}
+
+/**
+ * cockpit_web_response_enable_gzip:
+ * @self: the response
+ *
+ * Compress the (filtered) response body on the fly with gzip.
+ *
+ * Only valid for responses without a fixed Content-Length (chunked
+ * transfer). The caller is responsible for having negotiated the
+ * encoding with the client and for sending the Content-Encoding: gzip
+ * response header. Must be called before any body is queued.
+ */
+void
+cockpit_web_response_enable_gzip (CockpitWebResponse *self)
+{
+  g_return_if_fail (COCKPIT_IS_WEB_RESPONSE (self));
+  g_return_if_fail (self->compressor == NULL);
+
+  self->compressor = g_zlib_compressor_new (G_ZLIB_COMPRESSOR_FORMAT_GZIP, -1);
 }
 
 /**
@@ -600,6 +711,13 @@ cockpit_web_response_complete (CockpitWebResponse *self)
   /* Hold a reference until cockpit_web_response_done() */
   g_object_ref (self);
   self->complete = TRUE;
+
+  if (self->compressor && !g_str_equal (self->method, "HEAD"))
+    {
+      /* Finish the compressed stream, flushing what it still buffers */
+      g_autoptr(GBytes) tail = compress_block (self, NULL);
+      queue_block_raw (self, tail);
+    }
 
   if (self->chunked && !g_str_equal(self->method, "HEAD"))
     {
@@ -839,7 +957,7 @@ finish_headers (CockpitWebResponse *self,
   if ((seen & HEADER_VARY) == 0 && status >= 200 && status <= 299 &&
       self->cache_type == COCKPIT_WEB_RESPONSE_CACHE)
     {
-      g_string_append (string, "Vary: Cookie\r\n");
+      g_string_append_printf (string, "Vary: %s\r\n", self->vary ? self->vary : "Cookie");
     }
 
   if (!self->keep_alive)
@@ -1096,6 +1214,9 @@ cockpit_web_response_error_with_body (CockpitWebResponse *self,
 
   g_return_if_fail (COCKPIT_IS_WEB_RESPONSE (self));
 
+  /* The error replaces whatever response compression was set up for */
+  g_clear_object (&self->compressor);
+
   if (reason)
     {
       /* If sending arbitrary messages, make sure they're escaped */
@@ -1265,7 +1386,7 @@ web_response_file (CockpitWebResponse *response,
 {
   g_return_if_fail (COCKPIT_IS_WEB_RESPONSE (response));
   g_return_if_fail (!search_gzip || template_func == NULL);
-  g_return_if_fail (search_gzip == accept_gzip);
+  g_return_if_fail (!accept_gzip || template_func == NULL);
 
   if (!escaped)
     escaped = cockpit_web_response_get_path (response);
@@ -1298,7 +1419,25 @@ web_response_file (CockpitWebResponse *response,
       g_assert (path_has_prefix (path, root));
 
       g_autoptr(GError) error = NULL;
-      file = g_mapped_file_new (path, FALSE, &error);
+
+      /* When the client accepts gzip, prefer a precompressed .gz sibling */
+      if (accept_gzip)
+        {
+          g_autofree gchar *gz_path = g_strconcat (path, ".gz", NULL);
+          file = g_mapped_file_new (gz_path, FALSE, &error);
+          if (file != NULL)
+            {
+              is_gzip = TRUE;
+            }
+          else if (g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOENT) ||
+                   g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NAMETOOLONG))
+            {
+              g_clear_error (&error);
+            }
+        }
+
+      if (file == NULL && error == NULL)
+        file = g_mapped_file_new (path, FALSE, &error);
 
       if (file == NULL && search_gzip &&
           g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
@@ -1375,6 +1514,24 @@ web_response_file (CockpitWebResponse *response,
   if (is_gzip)
     seen |= append_header (string, "Content-Encoding", "gzip");
 
+  /* The body is compressed on the fly, so its size is not known up front */
+  if (response->compressor)
+    {
+      seen |= append_header (string, "Content-Encoding", "gzip");
+      content_length = -1;
+    }
+
+  /* A resource with negotiable encoding must tell caches that the body
+   * depends on the request's Accept-Encoding header */
+  if (accept_gzip || is_gzip || response->compressor)
+    {
+      const gchar *vary = response->vary;
+      if (!vary)
+        vary = response->cache_type == COCKPIT_WEB_RESPONSE_CACHE
+                   ? "Cookie, Accept-Encoding" : "Accept-Encoding";
+      seen |= append_header (string, "Vary", vary);
+    }
+
   g_autoptr(GBytes) headers_block = finish_headers (response, string, content_length, 200, seen);
   queue_bytes (response, headers_block);
 
@@ -1404,6 +1561,25 @@ cockpit_web_response_file (CockpitWebResponse *response,
                            const gchar **roots)
 {
   web_response_file (response, escaped, roots, FALSE, FALSE, NULL, NULL);
+}
+
+/**
+ * cockpit_web_response_file_negotiated:
+ * @response: the response
+ * @escaped: escaped path, or NULL to get from response
+ * @roots: directories to look for file in
+ * @accept_gzip: whether the request accepts gzip encoding
+ *
+ * Serve a file from disk, preferring a precompressed .gz sibling
+ * when the client accepts gzip content encoding.
+ */
+void
+cockpit_web_response_file_negotiated (CockpitWebResponse *response,
+                                      const gchar *escaped,
+                                      const gchar **roots,
+                                      gboolean accept_gzip)
+{
+  web_response_file (response, escaped, roots, FALSE, accept_gzip, NULL, NULL);
 }
 
 void

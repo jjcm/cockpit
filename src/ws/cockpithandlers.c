@@ -377,6 +377,23 @@ build_environment (CockpitAuth *auth, GHashTable *request_headers)
   return g_byte_array_free_to_bytes (buffer);
 }
 
+static gboolean
+request_accepts_gzip (GHashTable *headers)
+{
+  const gchar *accept;
+  g_auto(GStrv) encodings = NULL;
+
+  if (!headers)
+    return FALSE;
+
+  accept = g_hash_table_lookup (headers, "Accept-Encoding");
+  if (!accept)
+    return FALSE;
+
+  encodings = cockpit_web_server_parse_accept_list (accept, NULL);
+  return encodings && g_strv_contains ((const gchar * const *)encodings, "gzip");
+}
+
 static void
 send_login_html (CockpitWebResponse *response,
                  CockpitHandlerData *ws,
@@ -468,10 +485,22 @@ send_login_html (CockpitWebResponse *response,
       content_security_policy = cockpit_web_response_security_policy ("default-src 'self' 'unsafe-inline'",
                                                                       cockpit_web_response_get_origin (response));
 
+      /* The generated login document is not a file on disk, so it cannot
+       * have a precompressed sibling; compress it on the fly instead. */
+      gboolean gzip = request_accepts_gzip (headers);
+      if (gzip)
+        cockpit_web_response_enable_gzip (response);
+
+      /* The login page only varies with the session cookie (logging in or
+       * out changes it), so a browser may reuse it briefly instead of
+       * refetching the document on every navigation. */
       cockpit_web_response_headers (response, 200, "OK", -1,
                                     "Content-Type", "text/html",
                                     "Content-Security-Policy", content_security_policy,
                                     "Set-Cookie", cookie_line,
+                                    "Cache-Control", "private, max-age=300",
+                                    "Vary", "Cookie, Accept-Encoding",
+                                    "Content-Encoding", gzip ? "gzip" : NULL,
                                     NULL);
       cockpit_web_response_set_cache_type (response, COCKPIT_WEB_RESPONSE_NO_CACHE);
       if (cockpit_web_response_queue (response, bytes))
@@ -681,8 +710,13 @@ cockpit_handler_default (CockpitWebServer *server,
         }
       else if (g_str_has_prefix (remainder, "/static/"))
         {
+          gboolean accept_gzip = request_accepts_gzip (headers);
+          /* Stylesheets are templated at request time, so they cannot have
+           * precompressed siblings; compress them on the fly instead. */
+          if (g_str_has_suffix (remainder, ".css") && accept_gzip)
+            cockpit_web_response_enable_gzip (response);
           cockpit_branding_serve (service, response, path, remainder + 8,
-                                  data->os_release, data->branding_roots);
+                                  accept_gzip, data->os_release, data->branding_roots);
           return TRUE;
         }
     }

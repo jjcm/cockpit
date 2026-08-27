@@ -191,8 +191,9 @@ async function build() {
         // Reduces PF icon byte size by >50% per icon
         cockpitRemoveRHIconsPlugin(),
 
-        // cockpit-ws cannot currently serve compressed login page
-        ...production ? [cockpitCompressPlugin({ subdir: args.onlydir, exclude: /\/static/ })] : [],
+        // login page assets are templated/served directly by cockpit-ws, so
+        // they keep their plain files and get .gz siblings for negotiation
+        ...production ? [cockpitCompressPlugin({ subdir: args.onlydir, keep: /\/static/ })] : [],
 
         {
             name: 'notify-end',

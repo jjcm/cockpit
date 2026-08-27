@@ -214,6 +214,7 @@ cockpit_branding_serve (CockpitWebService *service,
                         CockpitWebResponse *response,
                         const gchar *full_path,
                         const gchar *static_path,
+                        gboolean accept_gzip,
                         GHashTable *local_os_release,
                         const gchar **local_roots)
 {
@@ -229,6 +230,13 @@ cockpit_branding_serve (CockpitWebService *service,
 
   cockpit_web_response_set_cache_type (response, COCKPIT_WEB_RESPONSE_CACHE);
 
+  /* Local static files are the same for every visitor: keying their
+   * cache entries on the (login-session) cookie only causes needless
+   * refetches whenever the cookie changes. Host branding is served
+   * through the session and keeps the default cookie-keyed caching. */
+  if (!is_host)
+    cockpit_web_response_set_vary (response, "Accept-Encoding");
+
   if (g_str_has_suffix (static_path, ".css"))
     {
       if (!is_host)
@@ -242,7 +250,7 @@ cockpit_branding_serve (CockpitWebService *service,
     }
   else
     {
-      cockpit_web_response_file (response, static_path, local_roots);
+      cockpit_web_response_file_negotiated (response, static_path, local_roots, accept_gzip);
     }
 
 out:

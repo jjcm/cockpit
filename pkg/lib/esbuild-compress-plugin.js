@@ -30,7 +30,7 @@ const getAllFiles = function(dirPath, arrayOfFiles) {
     return arrayOfFiles;
 };
 
-export const cockpitCompressPlugin = ({ subdir = '', exclude = null } = {}) => ({
+export const cockpitCompressPlugin = ({ subdir = '', exclude = null, keep = null } = {}) => ({
     name: NAME,
     setup(build) {
         build.onEnd(async () => {
@@ -41,7 +41,10 @@ export const cockpitCompressPlugin = ({ subdir = '', exclude = null } = {}) => (
                 if (exclude && exclude.test(dirent))
                     continue;
                 if (dirent.endsWith('.js') || dirent.endsWith('.css')) {
-                    gzipPromises.push(exec('gzip', ['-n9', dirent]));
+                    // paths matching `keep` retain the original file and gain
+                    // a .gz sibling, for servers that negotiate the encoding
+                    const flags = keep && keep.test(dirent) ? ['-fkn9'] : ['-n9'];
+                    gzipPromises.push(exec('gzip', [...flags, dirent]));
                 }
             }
             await Promise.all(gzipPromises);
