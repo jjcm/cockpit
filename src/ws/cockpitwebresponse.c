@@ -69,6 +69,9 @@ struct _CockpitWebResponse {
 
   /* Optional on-the-fly compression of the (filtered) body */
   GZlibCompressor *compressor;
+
+  /* Overrides the cache-type based default for the Vary header */
+  gchar *vary;
 };
 
 /* A megabyte is when we start to consider queue full enough */
@@ -150,6 +153,7 @@ cockpit_web_response_finalize (GObject *object)
   g_free (self->url_root);
   g_free (self->method);
   g_free (self->origin);
+  g_free (self->vary);
   g_assert (self->io == NULL);
   g_assert (self->out == NULL);
   g_queue_free_full (self->queue, (GDestroyNotify)g_bytes_unref);
@@ -598,6 +602,25 @@ queue_filter (gpointer data,
 }
 
 /**
+ * cockpit_web_response_set_vary:
+ * @self: the response
+ * @vary: the value for the Vary response header
+ *
+ * Override the cache-type based default (Vary: Cookie for cachable
+ * responses) for resources whose content does not depend on cookies,
+ * so that private caches keep them across session cookie changes.
+ */
+void
+cockpit_web_response_set_vary (CockpitWebResponse *self,
+                               const gchar *vary)
+{
+  g_return_if_fail (COCKPIT_IS_WEB_RESPONSE (self));
+
+  g_free (self->vary);
+  self->vary = g_strdup (vary);
+}
+
+/**
  * cockpit_web_response_enable_gzip:
  * @self: the response
  *
@@ -934,7 +957,7 @@ finish_headers (CockpitWebResponse *self,
   if ((seen & HEADER_VARY) == 0 && status >= 200 && status <= 299 &&
       self->cache_type == COCKPIT_WEB_RESPONSE_CACHE)
     {
-      g_string_append (string, "Vary: Cookie\r\n");
+      g_string_append_printf (string, "Vary: %s\r\n", self->vary ? self->vary : "Cookie");
     }
 
   if (!self->keep_alive)
@@ -1491,21 +1514,22 @@ web_response_file (CockpitWebResponse *response,
   if (is_gzip)
     seen |= append_header (string, "Content-Encoding", "gzip");
 
-  /* A resource with negotiable encoding must tell caches that the body
-   * depends on the request's Accept-Encoding header */
-  if (accept_gzip || is_gzip)
-    seen |= append_header (string, "Vary",
-                           response->cache_type == COCKPIT_WEB_RESPONSE_CACHE
-                               ? "Cookie, Accept-Encoding" : "Accept-Encoding");
-
   /* The body is compressed on the fly, so its size is not known up front */
   if (response->compressor)
     {
       seen |= append_header (string, "Content-Encoding", "gzip");
-      seen |= append_header (string, "Vary",
-                             response->cache_type == COCKPIT_WEB_RESPONSE_CACHE
-                                 ? "Cookie, Accept-Encoding" : "Accept-Encoding");
       content_length = -1;
+    }
+
+  /* A resource with negotiable encoding must tell caches that the body
+   * depends on the request's Accept-Encoding header */
+  if (accept_gzip || is_gzip || response->compressor)
+    {
+      const gchar *vary = response->vary;
+      if (!vary)
+        vary = response->cache_type == COCKPIT_WEB_RESPONSE_CACHE
+                   ? "Cookie, Accept-Encoding" : "Accept-Encoding";
+      seen |= append_header (string, "Vary", vary);
     }
 
   g_autoptr(GBytes) headers_block = finish_headers (response, string, content_length, 200, seen);

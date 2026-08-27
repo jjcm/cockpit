@@ -491,11 +491,15 @@ send_login_html (CockpitWebResponse *response,
       if (gzip)
         cockpit_web_response_enable_gzip (response);
 
+      /* The login page only varies with the session cookie (logging in or
+       * out changes it), so a browser may reuse it briefly instead of
+       * refetching the document on every navigation. */
       cockpit_web_response_headers (response, 200, "OK", -1,
                                     "Content-Type", "text/html",
                                     "Content-Security-Policy", content_security_policy,
                                     "Set-Cookie", cookie_line,
-                                    "Vary", "Accept-Encoding",
+                                    "Cache-Control", "private, max-age=300",
+                                    "Vary", "Cookie, Accept-Encoding",
                                     "Content-Encoding", gzip ? "gzip" : NULL,
                                     NULL);
       cockpit_web_response_set_cache_type (response, COCKPIT_WEB_RESPONSE_NO_CACHE);
